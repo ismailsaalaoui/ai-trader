@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>عميل التداول الذكي</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+    .container { max-width: 900px; margin: auto; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: #1e293b; padding: 15px; border-radius: 10px; border: 1px solid #334155; }
+    .val { font-size: 1.5rem; font-weight: bold; margin-top: 5px; }
+    .green { color: #22c55e; }
+    .red { color: #ef4444; }
+    .news { background: #1e293b; padding: 12px 15px; border-radius: 8px; margin-bottom: 20px; border-right: 4px solid #38bdf8; }
+    table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 10px; overflow: hidden; }
+    th, td { padding: 10px; text-align: center; border-bottom: 1px solid #334155; font-size: 0.85rem; }
+    th { background: #020617; color: #94a3b8; }
+    .dead-banner { display: none; background: #7f1d1d; color: #fecaca; padding: 20px; border-radius: 10px; text-align: center; font-size: 1.2rem; margin-bottom: 20px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h2>🤖 عميل الذكاء الاصطناعي للتداول (1 دقيقة)</h2>
+    <div id="deadBanner" class="dead-banner">💀 خسر العميل رصيده بالكامل ومات! سيتم إغلاق الموقع الآن.</div>
+
+    <div class="cards">
+      <div class="card"><div>الرصيد الحالي</div><div id="balance" class="val">$100.00</div></div>
+      <div class="card"><div>الحالة</div><div id="status" class="val green">حيّ ويتداول</div></div>
+      <div class="card"><div>وزن RSI (التعلم)</div><div id="w_rsi" class="val">40%</div></div>
+      <div class="card"><div>وزن EMA (التعلم)</div><div id="w_ema" class="val">40%</div></div>
+      <div class="card"><div>وزن الأخبار</div><div id="w_news" class="val">20%</div></div>
+    </div>
+
+    <div class="news">📰 <strong>آخر خبر يتابعه العميل:</strong> <span id="last_news">...</span></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>الوقت</th><th>الاتجاه</th><th>الدخول</th><th>الخروج</th><th>الربح/الخسارة</th><th>الرصيد</th><th>التحليل</th>
+        </tr>
+      </thead>
+      <tbody id="tradesBody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/api/status');
+        if (!res.ok) throw new Error('closed');
+        const data = await res.json();
+        const s = data.state;
+
+        document.getElementById('balance').textContent = `$${s.balance.toFixed(2)}`;
+        document.getElementById('balance').className = 'val ' + (s.balance >= 100 ? 'green' : 'red');
+        document.getElementById('w_rsi').textContent = `${(s.w_rsi * 100).toFixed(1)}%`;
+        document.getElementById('w_ema').textContent = `${(s.w_ema * 100).toFixed(1)}%`;
+        document.getElementById('w_news').textContent = `${(s.w_news * 100).toFixed(1)}%`;
+        document.getElementById('last_news').textContent = s.last_news;
+
+        if (s.is_dead) {
+          document.getElementById('status').textContent = 'ميت 💀';
+          document.getElementById('status').className = 'val red';
+          document.getElementById('deadBanner').style.display = 'block';
+        }
+
+        const tbody = document.getElementById('tradesBody');
+        tbody.innerHTML = data.trades.map(t => `
+          <tr>
+            <td>${t.timestamp}</td>
+            <td>${t.direction}</td>
+            <td>$${t.entry_price.toFixed(2)}</td>
+            <td>$${t.exit_price.toFixed(2)}</td>
+            <td class="${t.pnl >= 0 ? 'green' : 'red'}">${t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}$</td>
+            <td>$${t.balance_after.toFixed(2)}</td>
+            <td>${t.reason}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        document.getElementById('deadBanner').style.display = 'block';
+        document.getElementById('deadBanner').textContent = '🔌 تم إغلاق السيرفر وموت العميل نهائياً.';
+        document.getElementById('status').textContent = 'مغلق';
+        document.getElementById('status').className = 'val red';
+      }
+    }
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
