@@ -11,8 +11,12 @@ app = Flask(__name__)
 DB_PATH = "trader.db"
 
 INITIAL_BALANCE = 100.0
-LEVERAGE = 25
-POSITION_RATIO = 0.25
+LEVERAGE = 10
+POSITION_RATIO = 0.20
+FEE_RATE = 0.0005       # 0.05% عمولة لكل جهة (دخول + خروج)
+MIN_CONFIDENCE = 0.45   # لا يدخل إلا إذا كانت الثقة >= 45%
+TP_PCT = 0.0040         # جني أرباح +0.40% حركة سعر
+SL_PCT = 0.0025         # وقف خسارة -0.25% حركة سعر
 LEARNING_RATE = 0.15
 
 BULLISH_WORDS = ["surge", "rally", "etf", "approval", "bull", "gain", "high", "adoption", "buy", "growth"]
@@ -35,7 +39,9 @@ def init_db():
             w_ema REAL,
             w_news REAL,
             last_news TEXT,
-            death_time TEXT
+            death_time TEXT,
+            last_action TEXT DEFAULT 'جاري فحص السوق...',
+            total_fees REAL DEFAULT 0.0
         )
     """)
     c.execute("""
@@ -47,31 +53,50 @@ def init_db():
             exit_price REAL,
             pnl REAL,
             balance_after REAL,
-            reason TEXT
+            reason TEXT,
+            fee REAL DEFAULT 0.0
         )
     """)
+    for sql in [
+        "ALTER TABLE agent_state ADD COLUMN last_action TEXT DEFAULT 'جاري فحص السوق...'",
+        "ALTER TABLE agent_state ADD COLUMN total_fees REAL DEFAULT 0.0",
+        "ALTER TABLE trades ADD COLUMN fee REAL DEFAULT 0.0"
+    ]:
+        try:
+            c.execute(sql)
+        except Exception:
+            pass
+
     row = c.execute("SELECT * FROM agent_state WHERE id = 1").fetchone()
     if not row:
         c.execute("""
-            INSERT INTO agent_state (id, balance, is_dead, w_rsi, w_ema, w_news, last_news, death_time)
-            VALUES (1, ?, 0, 0.4, 0.4, 0.2, 'جاري انتظار الأخبار...', '')
+            INSERT INTO agent_state (id, balance, is_dead, w_rsi, w_ema, w_news, last_news, death_time, last_action, total_fees)
+            VALUES (1, ?, 0, 0.4, 0.4, 0.2, 'جاري انتظار الأخبار...', '', 'جاري فحص السوق...', 0.0)
         """, (INITIAL_BALANCE,))
     conn.commit()
     conn.close()
 
-def fetch_candles():
+def fetch_candles_5m():
     try:
-        url = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60"
+        url = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=300"
         r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
         r.raise_for_status()
-        data = r.json()
-        return [float(k[4]) for k in reversed(data[:30])]
+        return [float(k[4]) for k in reversed(r.json()[:30])]
     except Exception:
-        url = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1"
+        url = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=5"
         r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
         r.raise_for_status()
-        data = r.json()["result"]["XXBTZUSD"]
-        return [float(k[4]) for k in data[-30:]]
+        return [float(k[4]) for k in r.json()["result"]["XXBTZUSD"][-30:]]
+
+def fetch_spot_price():
+    try:
+        r = requests.get("https://api.coinbase.com/v2/prices/BTC-USD/spot", timeout=10)
+        r.raise_for_status()
+        return float(r.json()["data"]["amount"])
+    except Exception:
+        r = requests.get("https://api.kraken.com/0/public/Ticker?pair=XBTUSD", timeout=10)
+        r.raise_for_status()
+        return float(r.json()["result"]["XXBTZUSD"]["c"][0])
 
 def calc_rsi(prices, period=14):
     gains, losses = [], []
@@ -107,20 +132,27 @@ def fetch_news_sentiment():
         latest = titles[0] if titles else "لا توجد أخبار حالياً"
         return score, latest
     except Exception:
-        return 0.0, "تعذر جلب الأخبار (سيتم الاعتماد على التحليل الفني)"
+        return 0.0, "تعذر جلب الأخبار (الاعتماد على التحليل الفني)"
+
+def update_action(text, latest_news=None):
+    conn = get_db()
+    if latest_news:
+        conn.execute("UPDATE agent_state SET last_action = ?, last_news = ? WHERE id = 1", (text, latest_news))
+    else:
+        conn.execute("UPDATE agent_state SET last_action = ? WHERE id = 1", (text,))
+    conn.commit()
+    conn.close()
 
 def trading_loop():
     while True:
         conn = get_db()
         state = conn.execute("SELECT * FROM agent_state WHERE id = 1").fetchone()
+        conn.close()
         if state["is_dead"] == 1:
-            conn.close()
-            print("العميل ميت. تم إيقاف التداول نهائياً.")
             break
 
         try:
-            closes = fetch_candles()
-            entry_price = closes[-1]
+            closes = fetch_candles_5m()
             rsi = calc_rsi(closes)
             ema9 = calc_ema(closes[-15:], 9)
             ema21 = calc_ema(closes[-25:], 21)
@@ -134,22 +166,47 @@ def trading_loop():
                 state["w_ema"] * sig_ema +
                 state["w_news"] * sig_news
             )
-            direction = "LONG" if decision_score >= 0 else "SHORT"
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] فتح صفقة {direction} @ {entry_price} | الرصيد: ${state['balance']:.2f}")
 
-            time.sleep(60)
+            # لا يدخل إلا إذا كانت الثقة كافية لتغطية العمولات
+            if abs(decision_score) < MIN_CONFIDENCE:
+                update_action(f"ينتظر فرصة أفضل (ثقة الإشارة {abs(decision_score)*100:.0f}% أقل من 45%)", latest_news)
+                time.sleep(60)
+                continue
 
-            new_closes = fetch_candles()
-            exit_price = new_closes[-1]
+            direction = "LONG" if decision_score > 0 else "SHORT"
+            entry_price = fetch_spot_price()
+            update_action(f"صفقة مفتوحة {direction} @ ${entry_price:,.2f} (يراقب TP/SL)", latest_news)
+
+            exit_price = entry_price
+            close_reason = "انتهاء الوقت"
+            for _ in range(60):  # يراقب كل 15 ثانية لمدة أقصاها 15 دقيقة
+                time.sleep(15)
+                current_price = fetch_spot_price()
+                move = (current_price - entry_price) / entry_price
+                if direction == "SHORT":
+                    move = -move
+                if move >= TP_PCT:
+                    exit_price = current_price
+                    close_reason = "جني أرباح TP"
+                    break
+                if move <= -SL_PCT:
+                    exit_price = current_price
+                    close_reason = "وقف خسارة SL"
+                    break
+                exit_price = current_price
+
             pct_change = (exit_price - entry_price) / entry_price
             if direction == "SHORT":
                 pct_change = -pct_change
 
             trade_size = state["balance"] * POSITION_RATIO
-            pnl = trade_size * pct_change * LEVERAGE
-            new_balance = max(0.0, state["balance"] + pnl)
+            notional = trade_size * LEVERAGE
+            fee = notional * FEE_RATE * 2
+            gross_pnl = notional * pct_change
+            net_pnl = gross_pnl - fee
+            new_balance = max(0.0, state["balance"] + net_pnl)
 
-            reward = 1.0 if pnl > 0 else -1.0
+            reward = 1.0 if net_pnl > 0 else -1.0
             sign = 1.0 if direction == "LONG" else -1.0
 
             w_rsi = max(0.05, state["w_rsi"] + LEARNING_RATE * reward * (sig_rsi * sign))
@@ -164,27 +221,26 @@ def trading_loop():
             if is_dead:
                 new_balance = 0.0
 
-            reason = f"RSI:{rsi:.1f} | EMA9>{'21' if sig_ema>0 else '21(تحت)'} | News:{sig_news:+.2f}"
-
+            reason = f"{close_reason} | RSI:{rsi:.0f}"
+            conn = get_db()
             conn.execute("""
-                INSERT INTO trades (timestamp, direction, entry_price, exit_price, pnl, balance_after, reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (datetime.now().strftime("%H:%M:%S"), direction, entry_price, exit_price, pnl, new_balance, reason))
+                INSERT INTO trades (timestamp, direction, entry_price, exit_price, pnl, balance_after, reason, fee)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (datetime.now().strftime("%H:%M:%S"), direction, entry_price, exit_price, net_pnl, new_balance, reason, fee))
 
             conn.execute("""
                 UPDATE agent_state
-                SET balance = ?, is_dead = ?, w_rsi = ?, w_ema = ?, w_news = ?, last_news = ?, death_time = ?
+                SET balance = ?, is_dead = ?, w_rsi = ?, w_ema = ?, w_news = ?, last_news = ?, death_time = ?,
+                    last_action = ?, total_fees = total_fees + ?
                 WHERE id = 1
-            """, (new_balance, is_dead, w_rsi, w_ema, w_news, latest_news, death_time))
+            """, (new_balance, is_dead, w_rsi, w_ema, w_news, latest_news, death_time, f"أغلق {direction} ({close_reason})", fee))
             conn.commit()
             conn.close()
 
             if is_dead:
-                print("خسر العميل كامل الرصيد ومات!")
                 break
 
         except Exception as e:
-            conn.close()
             print("خطأ مؤقت:", e)
             time.sleep(15)
 
