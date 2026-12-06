@@ -60,10 +60,18 @@ def init_db():
     conn.close()
 
 def fetch_candles():
-    url = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=30"
-    r = requests.get(url, timeout=10)
-    r.raise_for_status()
-    return [float(k[4]) for k in r.json()]
+    try:
+        url = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60"
+        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        data = r.json()
+        return [float(k[4]) for k in reversed(data[:30])]
+    except Exception:
+        url = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1"
+        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        data = r.json()["result"]["XXBTZUSD"]
+        return [float(k[4]) for k in data[-30:]]
 
 def calc_rsi(prices, period=14):
     gains, losses = [], []
