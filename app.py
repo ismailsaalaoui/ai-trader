@@ -11,16 +11,27 @@ app = Flask(__name__)
 DB_PATH = "trader.db"
 
 INITIAL_BALANCE = 100.0
-LEVERAGE = 10
 POSITION_RATIO = 0.20
-FEE_RATE = 0.0005       # 0.05% عمولة لكل جهة (دخول + خروج)
-MIN_CONFIDENCE = 0.45   # لا يدخل إلا إذا كانت الثقة >= 45%
-TP_PCT = 0.0040         # جني أرباح +0.40% حركة سعر
-SL_PCT = 0.0025         # وقف خسارة -0.25% حركة سعر
+FEE_RATE = 0.0005       # 0.05% عمولة لكل جهة
+MIN_CONFIDENCE = 0.40   # يدخل عند توافق 40% فأكثر
 LEARNING_RATE = 0.15
 
-BULLISH_WORDS = ["surge", "rally", "etf", "approval", "bull", "gain", "high", "adoption", "buy", "growth"]
-BEARISH_WORDS = ["crash", "drop", "hack", "ban", "sec", "lawsuit", "bear", "loss", "fall", "fraud"]
+ASSETS = [
+    {"symbol": "BTC-USD",  "name": "بيتكوين",     "tp": 0.0040, "sl": 0.0025, "lev": 10},
+    {"symbol": "ETH-USD",  "name": "إيثريوم",     "tp": 0.0045, "sl": 0.0028, "lev": 10},
+    {"symbol": "GC=F",     "name": "الذهب",       "tp": 0.0020, "sl": 0.0012, "lev": 20},
+    {"symbol": "SI=F",     "name": "الفضة",       "tp": 0.0030, "sl": 0.0018, "lev": 15},
+    {"symbol": "CL=F",     "name": "البترول",     "tp": 0.0035, "sl": 0.0020, "lev": 15},
+    {"symbol": "EURUSD=X", "name": "يورو/دولار",  "tp": 0.0012, "sl": 0.0008, "lev": 30},
+    {"symbol": "GBPUSD=X", "name": "باوند/دولار", "tp": 0.0015, "sl": 0.0010, "lev": 30},
+    {"symbol": "USDJPY=X", "name": "دولار/ين",    "tp": 0.0015, "sl": 0.0010, "lev": 30},
+    {"symbol": "NVDA",     "name": "إنفيديا",     "tp": 0.0040, "sl": 0.0025, "lev": 5},
+    {"symbol": "TSLA",     "name": "تسلا",        "tp": 0.0045, "sl": 0.0028, "lev": 5},
+    {"symbol": "AAPL",     "name": "أبل",         "tp": 0.0030, "sl": 0.0018, "lev": 5},
+]
+
+BULLISH_WORDS = ["surge", "rally", "etf", "approval", "bull", "gain", "high", "rise", "jump", "growth", "profit", "beat"]
+BEARISH_WORDS = ["crash", "drop", "hack", "ban", "sec", "lawsuit", "bear", "loss", "fall", "plunge", "inflation", "war"]
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -40,7 +51,7 @@ def init_db():
             w_news REAL,
             last_news TEXT,
             death_time TEXT,
-            last_action TEXT DEFAULT 'جاري فحص السوق...',
+            last_action TEXT DEFAULT 'جاري فحص الأسواق...',
             total_fees REAL DEFAULT 0.0
         )
     """)
@@ -48,6 +59,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT,
+            asset TEXT DEFAULT 'بيتكوين',
             direction TEXT,
             entry_price REAL,
             exit_price REAL,
@@ -58,9 +70,10 @@ def init_db():
         )
     """)
     for sql in [
-        "ALTER TABLE agent_state ADD COLUMN last_action TEXT DEFAULT 'جاري فحص السوق...'",
+        "ALTER TABLE agent_state ADD COLUMN last_action TEXT DEFAULT 'جاري فحص الأسواق...'",
         "ALTER TABLE agent_state ADD COLUMN total_fees REAL DEFAULT 0.0",
-        "ALTER TABLE trades ADD COLUMN fee REAL DEFAULT 0.0"
+        "ALTER TABLE trades ADD COLUMN fee REAL DEFAULT 0.0",
+        "ALTER TABLE trades ADD COLUMN asset TEXT DEFAULT 'بيتكوين'"
     ]:
         try:
             c.execute(sql)
@@ -71,32 +84,31 @@ def init_db():
     if not row:
         c.execute("""
             INSERT INTO agent_state (id, balance, is_dead, w_rsi, w_ema, w_news, last_news, death_time, last_action, total_fees)
-            VALUES (1, ?, 0, 0.4, 0.4, 0.2, 'جاري انتظار الأخبار...', '', 'جاري فحص السوق...', 0.0)
+            VALUES (1, ?, 0, 0.4, 0.4, 0.2, 'جاري انتظار الأخبار...', '', 'جاري فحص الأسواق...', 0.0)
         """, (INITIAL_BALANCE,))
     conn.commit()
     conn.close()
 
-def fetch_candles_5m():
-    try:
-        url = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=300"
-        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
-        r.raise_for_status()
-        return [float(k[4]) for k in reversed(r.json()[:30])]
-    except Exception:
-        url = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=5"
-        r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
-        r.raise_for_status()
-        return [float(k[4]) for k in r.json()["result"]["XXBTZUSD"][-30:]]
+def fetch_yahoo_candles(symbol):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=5m&range=1d"
+    r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    timestamps = res.get("timestamp", [])
+    if not timestamps or (time.time() - timestamps[-1] > 1200):
+        return None, None  # السوق مغلق حالياً
+    closes = [float(c) for c in res["indicators"]["quote"][0]["close"] if c is not None]
+    if len(closes) < 25:
+        return None, None
+    spot = float(res["meta"].get("regularMarketPrice", closes[-1]))
+    return closes[-30:], spot
 
-def fetch_spot_price():
-    try:
-        r = requests.get("https://api.coinbase.com/v2/prices/BTC-USD/spot", timeout=10)
-        r.raise_for_status()
-        return float(r.json()["data"]["amount"])
-    except Exception:
-        r = requests.get("https://api.kraken.com/0/public/Ticker?pair=XBTUSD", timeout=10)
-        r.raise_for_status()
-        return float(r.json()["result"]["XXBTZUSD"]["c"][0])
+def fetch_live_price(symbol):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
+    r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    meta = r.json()["chart"]["result"][0]["meta"]
+    return float(meta["regularMarketPrice"])
 
 def calc_rsi(prices, period=14):
     gains, losses = [], []
@@ -119,20 +131,26 @@ def calc_ema(prices, period):
     return ema
 
 def fetch_news_sentiment():
-    try:
-        r = requests.get("https://cointelegraph.com/rss", timeout=10, headers={"User-Agent": "Mozilla/5.0"})
-        root = ET.fromstring(r.content)
-        titles = [item.find("title").text for item in root.findall(".//item")[:5] if item.find("title") is not None]
-        score = 0.0
-        for t in titles:
-            tl = t.lower()
-            score += sum(1 for w in BULLISH_WORDS if w in tl) * 0.25
-            score -= sum(1 for w in BEARISH_WORDS if w in tl) * 0.25
-        score = max(-1.0, min(1.0, score))
-        latest = titles[0] if titles else "لا توجد أخبار حالياً"
-        return score, latest
-    except Exception:
-        return 0.0, "تعذر جلب الأخبار (الاعتماد على التحليل الفني)"
+    urls = [
+        "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC=F,CL=F,EURUSD=X,NVDA,BTC-USD&region=US&lang=en-US",
+        "https://cointelegraph.com/rss"
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            root = ET.fromstring(r.content)
+            titles = [item.find("title").text for item in root.findall(".//item")[:6] if item.find("title") is not None]
+            if not titles:
+                continue
+            score = 0.0
+            for t in titles:
+                tl = t.lower()
+                score += sum(1 for w in BULLISH_WORDS if w in tl) * 0.20
+                score -= sum(1 for w in BEARISH_WORDS if w in tl) * 0.20
+            return max(-1.0, min(1.0, score)), titles[0]
+        except Exception:
+            continue
+    return 0.0, "تعذر جلب الأخبار (الاعتماد على التحليل الفني)"
 
 def update_action(text, latest_news=None):
     conn = get_db()
@@ -152,44 +170,62 @@ def trading_loop():
             break
 
         try:
-            closes = fetch_candles_5m()
-            rsi = calc_rsi(closes)
-            ema9 = calc_ema(closes[-15:], 9)
-            ema21 = calc_ema(closes[-25:], 21)
-
-            sig_rsi = (50 - rsi) / 50.0
-            sig_ema = 1.0 if ema9 > ema21 else -1.0
             sig_news, latest_news = fetch_news_sentiment()
+            best = None
+            open_count = 0
 
-            decision_score = (
-                state["w_rsi"] * sig_rsi +
-                state["w_ema"] * sig_ema +
-                state["w_news"] * sig_news
-            )
+            for asset in ASSETS:
+                try:
+                    closes, spot = fetch_yahoo_candles(asset["symbol"])
+                    if not closes:
+                        continue
+                    open_count += 1
+                    rsi = calc_rsi(closes)
+                    ema9 = calc_ema(closes[-15:], 9)
+                    ema21 = calc_ema(closes[-25:], 21)
 
-            # لا يدخل إلا إذا كانت الثقة كافية لتغطية العمولات
-            if abs(decision_score) < MIN_CONFIDENCE:
-                update_action(f"ينتظر فرصة أفضل (ثقة الإشارة {abs(decision_score)*100:.0f}% أقل من 45%)", latest_news)
+                    sig_rsi = (50 - rsi) / 50.0
+                    sig_ema = 1.0 if ema9 > ema21 else -1.0
+                    score = (
+                        state["w_rsi"] * sig_rsi +
+                        state["w_ema"] * sig_ema +
+                        state["w_news"] * sig_news
+                    )
+                    if best is None or abs(score) > abs(best["score"]):
+                        best = {
+                            "asset": asset, "score": score, "spot": spot,
+                            "rsi": rsi, "sig_rsi": sig_rsi, "sig_ema": sig_ema
+                        }
+                except Exception:
+                    continue
+
+            if not best or abs(best["score"]) < MIN_CONFIDENCE:
+                msg = f"يفحص {open_count} سوقاً مفتوحاً — أقوى إشارة: {best['asset']['name']} ({abs(best['score'])*100:.0f}%)" if best else "جاري فحص الأسواق المفتوحة..."
+                update_action(msg, latest_news)
                 time.sleep(60)
                 continue
 
-            direction = "LONG" if decision_score > 0 else "SHORT"
-            entry_price = fetch_spot_price()
-            update_action(f"صفقة مفتوحة {direction} @ ${entry_price:,.2f} (يراقب TP/SL)", latest_news)
+            asset = best["asset"]
+            direction = "LONG" if best["score"] > 0 else "SHORT"
+            entry_price = best["spot"]
+            update_action(f"صفقة مفتوحة: {asset['name']} ({direction}) @ {entry_price:,.4g}", latest_news)
 
             exit_price = entry_price
             close_reason = "انتهاء الوقت"
-            for _ in range(60):  # يراقب كل 15 ثانية لمدة أقصاها 15 دقيقة
+            for _ in range(60):
                 time.sleep(15)
-                current_price = fetch_spot_price()
+                try:
+                    current_price = fetch_live_price(asset["symbol"])
+                except Exception:
+                    continue
                 move = (current_price - entry_price) / entry_price
                 if direction == "SHORT":
                     move = -move
-                if move >= TP_PCT:
+                if move >= asset["tp"]:
                     exit_price = current_price
                     close_reason = "جني أرباح TP"
                     break
-                if move <= -SL_PCT:
+                if move <= -asset["sl"]:
                     exit_price = current_price
                     close_reason = "وقف خسارة SL"
                     break
@@ -200,17 +236,16 @@ def trading_loop():
                 pct_change = -pct_change
 
             trade_size = state["balance"] * POSITION_RATIO
-            notional = trade_size * LEVERAGE
+            notional = trade_size * asset["lev"]
             fee = notional * FEE_RATE * 2
-            gross_pnl = notional * pct_change
-            net_pnl = gross_pnl - fee
+            net_pnl = (notional * pct_change) - fee
             new_balance = max(0.0, state["balance"] + net_pnl)
 
             reward = 1.0 if net_pnl > 0 else -1.0
             sign = 1.0 if direction == "LONG" else -1.0
 
-            w_rsi = max(0.05, state["w_rsi"] + LEARNING_RATE * reward * (sig_rsi * sign))
-            w_ema = max(0.05, state["w_ema"] + LEARNING_RATE * reward * (sig_ema * sign))
+            w_rsi = max(0.05, state["w_rsi"] + LEARNING_RATE * reward * (best["sig_rsi"] * sign))
+            w_ema = max(0.05, state["w_ema"] + LEARNING_RATE * reward * (best["sig_ema"] * sign))
             w_news = max(0.05, state["w_news"] + LEARNING_RATE * reward * (sig_news * sign))
 
             total_w = w_rsi + w_ema + w_news
@@ -221,19 +256,19 @@ def trading_loop():
             if is_dead:
                 new_balance = 0.0
 
-            reason = f"{close_reason} | RSI:{rsi:.0f}"
+            reason = f"{close_reason} | RSI:{best['rsi']:.0f}"
             conn = get_db()
             conn.execute("""
-                INSERT INTO trades (timestamp, direction, entry_price, exit_price, pnl, balance_after, reason, fee)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (datetime.now().strftime("%H:%M:%S"), direction, entry_price, exit_price, net_pnl, new_balance, reason, fee))
+                INSERT INTO trades (timestamp, asset, direction, entry_price, exit_price, pnl, balance_after, reason, fee)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (datetime.now().strftime("%H:%M:%S"), asset["name"], direction, entry_price, exit_price, net_pnl, new_balance, reason, fee))
 
             conn.execute("""
                 UPDATE agent_state
                 SET balance = ?, is_dead = ?, w_rsi = ?, w_ema = ?, w_news = ?, last_news = ?, death_time = ?,
                     last_action = ?, total_fees = total_fees + ?
                 WHERE id = 1
-            """, (new_balance, is_dead, w_rsi, w_ema, w_news, latest_news, death_time, f"أغلق {direction} ({close_reason})", fee))
+            """, (new_balance, is_dead, w_rsi, w_ema, w_news, latest_news, death_time, f"أغلق {asset['name']} ({close_reason})", fee))
             conn.commit()
             conn.close()
 

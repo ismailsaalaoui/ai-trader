@@ -3,18 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>عميل التداول الذكي</title>
+  <title>عميل التداول الذكي - متعدد الأسواق</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 15px; }
-    .container { max-width: 950px; margin: auto; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 15px; }
+    .container { max-width: 980px; margin: auto; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 15px; }
     .card { background: #1e293b; padding: 12px; border-radius: 10px; border: 1px solid #334155; }
-    .val { font-size: 1.4rem; font-weight: bold; margin-top: 5px; }
+    .val { font-size: 1.35rem; font-weight: bold; margin-top: 5px; }
     .green { color: #22c55e; }
     .red { color: #ef4444; }
     .box { background: #1e293b; padding: 12px 15px; border-radius: 8px; margin-bottom: 12px; border-right: 4px solid #38bdf8; font-size: 0.95rem; }
     .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 10px; overflow: hidden; min-width: 600px; }
+    table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 10px; overflow: hidden; min-width: 650px; }
     th, td { padding: 9px; text-align: center; border-bottom: 1px solid #334155; font-size: 0.85rem; }
     th { background: #020617; color: #94a3b8; }
     .dead-banner { display: none; background: #7f1d1d; color: #fecaca; padding: 18px; border-radius: 10px; text-align: center; font-size: 1.2rem; margin-bottom: 15px; }
@@ -22,7 +22,7 @@
 </head>
 <body>
   <div class="container">
-    <h2>🤖 عميل الذكاء الاصطناعي (تداول ذكي + عمولات)</h2>
+    <h2>🤖 عميل الذكاء الاصطناعي (أسهم • فوركس • ذهب • بترول • كريبتو)</h2>
     <div id="deadBanner" class="dead-banner">💀 خسر العميل رصيده بالكامل ومات!</div>
 
     <div class="cards">
@@ -35,13 +35,13 @@
     </div>
 
     <div class="box">⚡ <strong>القرار الحالي:</strong> <span id="last_action">...</span></div>
-    <div class="box">📰 <strong>آخر خبر:</strong> <span id="last_news">...</span></div>
+    <div class="box">📰 <strong>آخر خبر اقتصادي:</strong> <span id="last_news">...</span></div>
 
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>الوقت</th><th>الاتجاه</th><th>الدخول</th><th>الخروج</th><th>العمولة</th><th>الصافي</th><th>الرصيد</th><th>السبب</th>
+            <th>الوقت</th><th>الأصل</th><th>الاتجاه</th><th>الدخول</th><th>الخروج</th><th>العمولة</th><th>الصافي</th><th>الرصيد</th><th>السبب</th>
           </tr>
         </thead>
         <tbody id="tradesBody"></tbody>
@@ -75,9 +75,10 @@
         document.getElementById('tradesBody').innerHTML = data.trades.map(t => `
           <tr>
             <td>${t.timestamp}</td>
+            <td><strong>${t.asset || 'بيتكوين'}</strong></td>
             <td>${t.direction}</td>
-            <td>$${t.entry_price.toFixed(2)}</td>
-            <td>$${t.exit_price.toFixed(2)}</td>
+            <td>${Number(t.entry_price).toLocaleString('en-US', {maximumFractionDigits: 4})}</td>
+            <td>${Number(t.exit_price).toLocaleString('en-US', {maximumFractionDigits: 4})}</td>
             <td class="red">-$${(t.fee || 0).toFixed(2)}</td>
             <td class="${t.pnl >= 0 ? 'green' : 'red'}">${t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}$</td>
             <td>$${t.balance_after.toFixed(2)}</td>
